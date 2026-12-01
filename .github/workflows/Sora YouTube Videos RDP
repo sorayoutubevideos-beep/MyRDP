@@ -1,0 +1,204 @@
+name: Sora YouTube Videos
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Configure Core RDP Settings
+        shell: powershell
+        run: |
+          # Enable Remote Desktop and disable Network Level Authentication
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+
+          # Allow blank/no-password RDP logins
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' `
+                             -Name "LimitBlankPasswordUse" -Value 0 -Force
+
+          # Remove any existing rule with the same name to avoid duplication
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+
+          # Allow incoming RDP connections on port 3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create Passwordless RDP User
+        shell: powershell
+        run: |
+          # Disable Windows password complexity and minimum length requirements
+          secedit /export /cfg C:\secpol.cfg
+          (Get-Content C:\secpol.cfg) `
+            -replace 'PasswordComplexity = 1', 'PasswordComplexity = 0' `
+            -replace 'MinimumPasswordLength = \d+', 'MinimumPasswordLength = 0' |
+            Set-Content C:\secpol.cfg
+          secedit /configure /db C:\Windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY
+          Remove-Item C:\secpol.cfg -Force
+
+          $username = "Sora YouTube Videos"
+          New-LocalUser -Name $username -NoPassword -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $username
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+
+          # Initialize user profile, app, and saved data directories
+          $folders = @(
+              "C:\Users\$username\Desktop",
+              "C:\Users\$username\Documents",
+              "C:\Users\$username\Downloads",
+              "C:\Users\$username\Pictures",
+              "C:\Users\$username\Videos",
+              "C:\Users\$username\AppData\Roaming",
+              "C:\Users\$username\AppData\Local\Programs",
+              "C:\Users\$username\AppData\Local\Google",
+              "C:\Users\$username\AppData\Local\Microsoft\Edge\User Data",
+              "C:\Apps",
+              "C:\SavedData"
+          )
+          foreach ($dir in $folders) {
+              New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          }
+
+          echo "RDP_CREDS=User: $username | Password: (None)" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name $username)) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Restore Saved Session, Apps, Files, and Tailscale State
+        id: restore-data
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            C:\Users\Sora YouTube Videos\Desktop
+            C:\Users\Sora YouTube Videos\Documents
+            C:\Users\Sora YouTube Videos\Downloads
+            C:\Users\Sora YouTube Videos\Pictures
+            C:\Users\Sora YouTube Videos\Videos
+            C:\Users\Sora YouTube Videos\AppData\Roaming
+            C:\Users\Sora YouTube Videos\AppData\Local\Programs
+            C:\Users\Sora YouTube Videos\AppData\Local\Google
+            C:\Users\Sora YouTube Videos\AppData\Local\Microsoft\Edge\User Data
+            C:\Apps
+            C:\SavedData
+            C:\ProgramData\Tailscale
+          key: sora-rdp-session-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sora-rdp-session-
+
+      - name: Reinstall Saved Apps from Previous Session
+        shell: powershell
+        run: |
+          $appManifest = "C:\SavedData\installed-apps.json"
+          if (Test-Path $appManifest) {
+              Write-Host "Restoring apps from previous session..."
+              winget import -i $appManifest --accept-package-agreements --accept-source-agreements --ignore-unavailable
+          } else {
+              Write-Host "No previous app manifest found; skipping app reinstall."
+          }
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        shell: powershell
+        run: |
+          # Hostname uses hyphen (Sora-Gamer) because Tailscale/DNS hostnames do not allow spaces
+          $hostname = "Sora-Gamer"
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $authKey = "${{ secrets.TAILSCALE_AUTH_KEY }}"
+          $stateFile = "C:\ProgramData\Tailscale\server-state.conf"
+
+          if (Test-Path $stateFile) {
+              Write-Host "Restored Tailscale state found. Reconnecting without login link..."
+              & $tsExe up --hostname=$hostname --unattended
+          } elseif ($authKey) {
+              Write-Host "Using TAILSCALE_AUTH_KEY for initial Tailscale connection..."
+              & $tsExe up --authkey=$authKey --hostname=$hostname --unattended
+          } else {
+              Write-Error "No cached Tailscale state and no TAILSCALE_AUTH_KEY secret provided."
+              exit 1
+          }
+
+          # Wait for Tailscale to assign an IPv4 address
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+              $tsIP = & $tsExe ip -4 2>$null
+              if (-not $tsIP) { Start-Sleep -Seconds 5 }
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        shell: powershell
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Maintain Connection
+        shell: powershell
+        run: |
+          Write-Host "=== RDP ACCESS ==="
+          Write-Host "Host Name: Sora-Gamer"
+          Write-Host "Address:   $env:TAILSCALE_IP"
+          Write-Host "Username:  Sora YouTube Videos"
+          Write-Host "Password:  (None - No password required)"
+          Write-Host "Saved:     Desktop, Documents, Downloads, Pictures, Videos, C:\Apps, C:\SavedData, Browser Sessions, & Winget Apps"
+          Write-Host "=================="
+
+          # Sleep 5h 45m (20,700s) so the save steps finish before GitHub's 6-hour (360m) hard limit
+          Start-Sleep -Seconds 20700
+
+      - name: Export Installed Apps List
+        if: always()
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\SavedData" | Out-Null
+          winget export -o "C:\SavedData\installed-apps.json" --accept-source-agreements 2>$null
+
+      - name: Save Session, Apps, Files, and Tailscale State
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\Users\Sora YouTube Videos\Desktop
+            C:\Users\Sora YouTube Videos\Documents
+            C:\Users\Sora YouTube Videos\Downloads
+            C:\Users\Sora YouTube Videos\Pictures
+            C:\Users\Sora YouTube Videos\Videos
+            C:\Users\Sora YouTube Videos\AppData\Roaming
+            C:\Users\Sora YouTube Videos\AppData\Local\Programs
+            C:\Users\Sora YouTube Videos\AppData\Local\Google
+            C:\Users\Sora YouTube Videos\AppData\Local\Microsoft\Edge\User Data
+            C:\Apps
+            C:\SavedData
+            C:\ProgramData\Tailscale
+          key: sora-rdp-session-${{ github.run_id }}-${{ github.run_attempt }}
