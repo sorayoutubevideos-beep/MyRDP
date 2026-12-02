@@ -1,0 +1,322 @@
+name: Sora YouTube Videos
+on:
+workflow_dispatch:
+jobs:
+secure-rdp:
+runs-on: windows-latest
+timeout-minutes: 360
+steps:
+- name: Checkout Repository Assets
+uses: actions/checkout@v4
+- name: Set USA Huntsville Alabama Region, Country, Language & Default Location (No VPN)
+shell: powershell
+run: |
+# Set Windows Country/Region to United States (GeoID 244), English (US), and Central Time (Huntsville, AL)
+Set-WinHomeLocation -GeoId 244
+Set-WinSystemLocale -SystemLocale en-US
+Set-WinUILanguageOverride -Language en-US
+Set-WinUserLanguageList -LanguageList en-US -Force
+Set-Culture -CultureInfo en-US
+Set-TimeZone -Id "Central Standard Time"
+# Enable Windows Location Service and set Default Location to Huntsville, AL (3409 Elizabeth St NW, Huntsville, AL 35810)
+$consentPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location"
+New-Item -Path $consentPath -Force | Out-Null
+Set-ItemProperty -Path $consentPath -Name "Value" -Value "Allow" -Force
+$defaultLocPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides{BFA794E4-F964-4FDB-90F6-51056BFE4B44}"
+New-Item -Path $defaultLocPath -Force | Out-Null
+Set-ItemProperty -Path $defaultLocPath -Name "SensorPermissionState" -Value 1 -Type DWord -Force
+Set-ItemProperty -Path $defaultLocPath -Name "Latitude" -Value "34.73" -Force
+Set-ItemProperty -Path $defaultLocPath -Name "Longitude" -Value "-86.59" -Force
+Set-ItemProperty -Path $defaultLocPath -Name "Address" -Value "3409 Elizabeth St NW, Huntsville, AL 35810, United States" -Force
+- name: Configure Core RDP Settings
+shell: powershell
+run: |
+# Enable Remote Desktop and disable Network Level Authentication
+Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+-Name "UserAuthentication" -Value 0 -Force
+Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+-Name "SecurityLayer" -Value 0 -Force
+# Allow blank/no-password RDP logins
+Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' `
+-Name "LimitBlankPasswordUse" -Value 0 -Force
+# Remove any existing rule with the same name to avoid duplication
+netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+# Allow incoming RDP connections on port 3389
+netsh advfirewall firewall add rule name="RDP-Tailscale" `
+dir=in action=allow protocol=TCP localport=3389
+Restart-Service -Name TermService -Force
+- name: Capture Baseline Pre-Installed Apps
+shell: powershell
+run: |
+New-Item -ItemType Directory -Force -Path "C:\SavedData" | Out-Null
+winget export -o "C:\baseline-apps.json" --accept-source-agreements 2>$null
+if (Test-Path "C:\baseline-apps.json") {
+Write-Host "Baseline pre-installed apps captured."
+}
+- name: Create Passwordless RDP User & Directories
+shell: powershell
+run: |
+# Disable Windows password complexity and minimum length requirements
+secedit /export /cfg C:\secpol.cfg
+(Get-Content C:\secpol.cfg) -replace 'PasswordComplexity = 1', 'PasswordComplexity = 0'
+-replace 'MinimumPasswordLength = \d+', 'MinimumPasswordLength = 0' |
+Set-Content C:\secpol.cfg
+secedit /configure /db C:\Windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY
+Remove-Item C:\secpol.cfg -Force
+$username = "Sora YouTube Videos"
+New-LocalUser -Name $username -NoPassword -AccountNeverExpires
+Add-LocalGroupMember -Group "Administrators" -Member $username
+Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+# Initialize user profile, shortcuts, app, VST plugin, and saved data directories
+$folders = @(
+"C:\Users$username\Desktop",
+"C:\Users$username\Documents",
+"C:\Users$username\Downloads",
+"C:\Users$username\Pictures",
+"C:\Users$username\Videos",
+"C:\Users$username\AppData\Roaming",
+"C:\Users$username\AppData\Local\Programs",
+"C:\Users$username\AppData\Local\Google",
+"C:\Users$username\AppData\Local\Microsoft\Edge\User Data",
+"C:\Users\Public\Desktop",
+"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+"C:\Program Files (x86)\VstPlugins",
+"C:\Program Files\VstPlugins",
+"C:\Program Files\Common Files\VST3",
+"C:\Program Files\VEGAS",
+"C:\Program Files\Image-Line",
+"C:\Program Files (x86)\Image-Line",
+"C:\Apps",
+"C:\SavedData",
+"C:\SavedData\Installers"
+)
+foreach (dir infolders) {
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+}
+echo "RDP_CREDS=User: $username \vert{} Password: (None)" >> $env:GITHUB_ENV
+if (-not (Get-LocalUser -Name $username)) {
+Write-Error "User creation failed"
+exit 1
+}
+- name: Restore Saved Session, Apps, Shortcuts, VST Plugins, Files, and Tailscale State
+id: restore-data
+uses: actions/cache/restore@v4
+with:
+path: |
+C:\Users\Sora YouTube Videos\Desktop
+C:\Users\Sora YouTube Videos\Documents
+C:\Users\Sora YouTube Videos\Downloads
+C:\Users\Sora YouTube Videos\Pictures
+C:\Users\Sora YouTube Videos\Videos
+C:\Users\Sora YouTube Videos\AppData\Roaming
+C:\Users\Sora YouTube Videos\AppData\Local\Programs
+C:\Users\Sora YouTube Videos\AppData\Local\Google
+C:\Users\Sora YouTube Videos\AppData\Local\Microsoft\Edge\User Data
+C:\Users\Public\Desktop
+C:\ProgramData\Microsoft\Windows\Start Menu\Programs
+C:\Program Files (x86)\VstPlugins
+C:\Program Files\VstPlugins
+C:\Program Files\Common Files\VST3
+C:\Program Files\VEGAS
+C:\Program Files\Image-Line
+C:\Program Files (x86)\Image-Line
+C:\Apps
+C:\SavedData
+C:\ProgramData\Tailscale
+key: sora-rdp-session-{{ github.run_id }}-{{ github.run_attempt }}
+restore-keys: |
+sora-rdp-session-
+- name: Configure Wallpaper, Animation Effects & USA Huntsville Location on Logon
+shell: powershell
+run: |
+$repoWallpaper = "$env:GITHUB_WORKSPACE.github\assets\wallpaper.jpg"
+$destWallpaper = "C:\SavedData\wallpaper.jpg"
+if (Test-Path $repoWallpaper) {
+Copy-Item -Path repoWallpaper -DestinationdestWallpaper -Force
+}
+$scriptPath = "C:\SavedData\apply-user-settings.ps1"
+@'
+# 1. Remember & enforce United States Country/Region, English (US), and Huntsville, AL Location
+Set-WinHomeLocation -GeoId 244
+Set-WinUserLanguageList -LanguageList en-US -Force
+Set-Culture -CultureInfo en-US
+New-Item -Path "HKCU:\Control Panel\International\Geo" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Control Panel\International\Geo" -Name "Nation" -Value "244" -Force
+Set-ItemProperty -Path "HKCU:\Control Panel\International\Geo" -Name "Name" -Value "US" -Force
+Set-ItemProperty -Path "HKCU:\Control Panel\International" -Name "sCountry" -Value "United States" -Force
+Set-ItemProperty -Path "HKCU:\Control Panel\International" -Name "iCountry" -Value "1" -Force
+Set-ItemProperty -Path "HKCU:\Control Panel\International" -Name "LocaleName" -Value "en-US" -Force
+# 2. Keep Animation Effects & Transparency Effects ON in Accessibility > Visual effects
+Set-ItemProperty -Path "HKCU:\Control Panel\Desktop\WindowMetrics" -Name "MinAnimate" -Value "1" -Force
+New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" -Name "VisualFXSetting" -Value 1 -Force
+Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "EnableTransparency" -Value 1 -Force
+Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "DragFullWindows" -Value "1" -Force
+Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "UserPreferencesMask" -Value (byte[]) -Force
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class UserUI {
+[DllImport("user32.dll", CharSet = CharSet.Auto)]
+public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
+[DllImport("user32.dll", SetLastError = true)]
+public static extern bool SystemParametersInfo(int uAction, int uParam, IntPtr lpvParam, int fuWinIni);
+}
+"@
+[UserUI]::SystemParametersInfo(0x1043, 0, [IntPtr]1, 3) | Out-Null
+[UserUI]::SystemParametersInfo(0x103F, 0, [IntPtr]1, 3) | Out-Null
+# 3. Apply custom wallpaper if present
+$img = "C:\SavedData\wallpaper.jpg"
+if (Test-Path $img) {
+Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name Wallpaper -Value $img
+Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name WallpaperStyle -Value "10"
+Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name TileWallpaper -Value "0"
+[UserUI]::SystemParametersInfo(20, 0, $img, 3) | Out-Null
+}
+RUNDLL32.EXE user32.dll,UpdatePerUserSystemParameters 1, True
+'@ | Set-Content -Path $scriptPath -Force
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$scriptPath""
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User "Sora YouTube Videos"
+Register-ScheduledTask -TaskName "ApplySoraUserSettings" -Action action -Triggertrigger -Force | Out-Null
+Write-Host "Wallpaper, Animation Effects, and USA/Huntsville Country & Region scheduled for RDP logon."
+- name: Install Required & Newly Added Apps (Skip Already Installed)
+continue-on-error: true
+shell: powershell
+run: |
+if (Test-Path "C:\SavedData\installed-apps.json") {
+Remove-Item "C:\SavedData\installed-apps.json" -Force
+}
+$requiredIds = @("Audacity.Audacity")
+$userManifest = "C:\SavedData\user-installed-apps.json"
+if (Test-Path $userManifest) {
+json = Get-ContentuserManifest -Raw | ConvertFrom-Json
+foreach (source injson.Sources) {
+foreach (pkg insource.Packages) {
+if ($pkg.PackageIdentifier -and (requiredIds -notcontainspkg.PackageIdentifier)) {
+$requiredIds +=$pkg.PackageIdentifier
+}
+}
+}
+}
+foreach (pkgId inrequiredIds) {
+winget list --id $pkgId --exact --accept-source-agreements *>$null
+if ($LASTEXITCODE -eq 0) {
+Write-Host "Skipping $pkgId (already installed)."
+} else {
+Write-Host "Installing new app: $pkgId ..."
+winget install --id $pkgId --exact --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
+}
+}
+exit 0
+- name: Install Tailscale
+shell: powershell
+run: |
+$tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+$installerPath = "$env:TEMP\tailscale.msi"
+Invoke-WebRequest -Uri tsUrl -OutFileinstallerPath
+Start-Process msiexec.exe -ArgumentList "/i", ""$installerPath"", "/quiet", "/norestart" -Wait
+Remove-Item $installerPath -Force
+- name: Establish Tailscale Connection (No VPN Exit Node)
+shell: powershell
+run: |
+$hostname = "Sora-Gamer"
+$tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+authKey = "{{ secrets.TAILSCALE_AUTH_KEY }}"
+$stateFile = "C:\ProgramData\Tailscale\server-state.conf"
+if (Test-Path $stateFile) {
+Write-Host "Restored Tailscale state found. Reconnecting directly without VPN exit node..."
+& $tsExe up --hostname=$hostname --exit-node= --unattended
+} elseif ($authKey) {
+Write-Host "Using TAILSCALE_AUTH_KEY for initial Tailscale connection (no VPN exit node)..."
+& $tsExe up --authkey=$authKey --hostname=$hostname --exit-node= --unattended
+} else {
+Write-Error "No cached Tailscale state and no TAILSCALE_AUTH_KEY secret provided."
+exit 1
+}
+$tsIP = nullretries = 0
+while (-not $tsIP -and $retries -lt 12) {$tsIP = & $tsExe ip -4 2>$null
+if (-not $tsIP) { Start-Sleep -Seconds 5 }$retries++
+}
+if (-not $tsIP) {
+Write-Error "Tailscale IP not assigned. Exiting."
+exit 1
+}
+echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+- name: Verify RDP Accessibility
+shell: powershell
+run: |
+Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+testResult = Test-NetConnection -ComputerNameenv:TAILSCALE_IP -Port 3389
+if (-not $testResult.TcpTestSucceeded) {
+Write-Error "TCP connection to RDP port 3389 failed"
+exit 1
+}
+Write-Host "TCP connectivity successful!"
+- name: Maintain Connection
+shell: powershell
+run: |
+Write-Host "=== RDP ACCESS ="
+Write-Host "Host Name: Sora-Gamer"
+Write-Host "Address:   $env:TAILSCALE_IP"
+Write-Host "Username:  Sora YouTube Videos"
+Write-Host "Password:  (None - No password required)"
+Write-Host "Country:   United States (English en-US)"
+Write-Host "Location:  3409 Elizabeth St NW, Huntsville, AL 35810 (Central Time - No VPN)"
+Write-Host "Visuals:   Animation Effects ON + Custom Wallpaper"
+Write-Host "Saved:     Desktop & Start Menu Shortcuts, User Files, Browser Sessions, Vegas Pro 15, Audacity, IL Vocodex & x86 VstPlugins"
+Write-Host "================"
+# Sleep 5h 45m (20,700s) so the save steps finish before GitHub's 6-hour (360m) hard limit
+Start-Sleep -Seconds 20700
+- name: Export Only Newly Installed User Apps
+if: always()
+shell: powershell
+run: |
+New-Item -ItemType Directory -Force -Path "C:\SavedData" | Out-Null
+winget export -o "C:\current-apps.json" --accept-source-agreements 2>$null
+if ((Test-Path "C:\baseline-apps.json") -and (Test-Path "C:\current-apps.json")) {
+$baseJson = Get-Content "C:\baseline-apps.json" -Raw | ConvertFrom-Json
+$currJson = Get-Content "C:\current-apps.json" -Raw | ConvertFrom-Json
+$baseIds = @()
+foreach (s inbaseJson.Sources) {
+foreach (p ins.Packages) { $baseIds +=$p.PackageIdentifier }
+}
+$newPackages = @()
+foreach (s incurrJson.Sources) {
+foreach (p ins.Packages) {
+if (baseIds -notcontainsp.PackageIdentifier) {
+$newPackages +=$p
+}
+}
+}
+if ($currJson.Sources.Count -gt 0) {
+$currJson.Sources[0].Packages =$newPackages
+}
+$currJson | ConvertTo-Json -Depth 10 | Set-Content "C:\SavedData\user-installed-apps.json"
+Write-Host "Saved $($newPackages.Count) newly installed app(s) for future reruns."
+}
+- name: Save Session, Apps, Shortcuts, VST Plugins, Files, and Tailscale State
+if: always()
+uses: actions/cache/save@v4
+with:
+path: |
+C:\Users\Sora YouTube Videos\Desktop
+C:\Users\Sora YouTube Videos\Documents
+C:\Users\Sora YouTube Videos\Downloads
+C:\Users\Sora YouTube Videos\Pictures
+C:\Users\Sora YouTube Videos\Videos
+C:\Users\Sora YouTube Videos\AppData\Roaming
+C:\Users\Sora YouTube Videos\AppData\Local\Programs
+C:\Users\Sora YouTube Videos\AppData\Local\Google
+C:\Users\Sora YouTube Videos\AppData\Local\Microsoft\Edge\User Data
+C:\Users\Public\Desktop
+C:\ProgramData\Microsoft\Windows\Start Menu\Programs
+C:\Program Files (x86)\VstPlugins
+C:\Program Files\VstPlugins
+C:\Program Files\Common Files\VST3
+C:\Program Files\VEGAS
+C:\Program Files\Image-Line
+C:\Program Files (x86)\Image-Line
+C:\Apps
+C:\SavedData
+C:\ProgramData\Tailscale
+key: sora-rdp-session-{{ github.run_id }}-{{ github.run_attempt }}
